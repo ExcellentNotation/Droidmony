@@ -200,56 +200,364 @@ index 241fe04..3bfcb2c 100644
     assert(cmdbuf->cur_batch);
     return cmdbuf->cur_batch;
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
-index af2102b..1d326f6 100644
+index af2102b..9b7691e 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
-@@ -5375,6 +5375,15 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
-              dyns->ds.stencil.test_enable) ||
-             cmdbuf->state.gfx.occlusion_query.mode !=
-                MALI_OCCLUSION_MODE_DISABLED;
-+         const VkImageAspectFlags roa = dyns->rasterization_order_access;
-+         const bool roa_color = roa & VK_IMAGE_ASPECT_COLOR_BIT;
-+         const bool roa_zs =
-+            roa & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-+         if (roa_zs || z_attachment_read(fs, &dyns->ial) ||
-+             s_attachment_read(fs, &dyns->ial)) {
-+            cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_LATE;
-+            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
+@@ -5012,14 +5012,95 @@ v9_prepare_stage_driver_set(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
++static unsigned
++v9_vary_stride(const struct panvk_shader_variant *vs)
++{
++   const unsigned vary_slots = MAX2(vs->info.varyings.formats.count, 1);
++   return MAX2(vary_slots * 16,
++               ALIGN_POT(vs->info.varyings.formats.generic_size_B, 16));
++}
++
++static void
++v9_emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
++                      const struct panvk_shader_variant *vs,
++                      struct mali_attribute_packed *descs,
++                      uint32_t max_descs)
++{
++   const struct panvk_shader_variant *fs =
++      panvk_shader_only_variant(get_fs(cmdbuf));
++   if (!vs || !fs)
++      return;
++
++   const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
++   const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
++   pan_varying_layout_require_layout(vs_layout);
++   pan_varying_layout_require_format(fs_format);
++
++   const unsigned vary_stride = v9_vary_stride(vs);
++   const uint32_t count = MIN2(fs_format->count, max_descs);
++   for (uint32_t i = 0; i < count; i++) {
++      const struct pan_varying_slot *fs_slot =
++         pan_varying_layout_slot_at(fs_format, i);
++      if (!fs_slot || fs_slot->section != PAN_VARYING_SECTION_GENERIC)
++         continue;
++
++      unsigned offset = 0;
++      enum pipe_format format = PIPE_FORMAT_NONE;
++      const struct pan_varying_slot *vs_slot =
++         pan_varying_layout_find_slot(vs_layout, fs_slot->location);
++      if (vs_slot) {
++         nir_alu_type base_type = nir_alu_type_get_base_type(fs_slot->alu_type);
++         nir_alu_type bit_size = nir_alu_type_get_type_size(vs_slot->alu_type);
++         offset = vs_slot->offset;
++         format = pan_varying_format(base_type | bit_size, vs_slot->ncomps);
++      }
++
++      pan_pack(&descs[i], ATTRIBUTE, cfg) {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_VERTEX_PACKET;
++         cfg.offset_enable = false;
++         cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
++         cfg.table = 61;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
++         cfg.offset = 1024 + offset;
++         cfg.buffer_index = 0;
++         cfg.attribute_stride = vary_stride;
++         cfg.packet_stride = vary_stride + 16;
++      }
++   }
++}
++
+ static VkResult
+-v9_prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
++v9_prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf,
++                         const struct panvk_shader_variant *vs)
+ {
+-   if (!cmdbuf->state.gfx.fs.shader)
++   const struct panvk_shader *shader = cmdbuf->state.gfx.fs.shader;
++   if (!shader)
+       return VK_SUCCESS;
+ 
+-   return v9_prepare_stage_driver_set(cmdbuf, cmdbuf->state.gfx.fs.shader,
+-                                      &cmdbuf->state.gfx.fs.desc);
++   const struct panvk_shader_desc_info *info = &shader->desc_info;
++   const uint32_t var_count = info->fs_varying_attr_desc_count;
++   if (var_count == 0)
++      return v9_prepare_stage_driver_set(cmdbuf, shader,
++                                         &cmdbuf->state.gfx.fs.desc);
++
++   const uint32_t desc_count = var_count + info->dyn_bufs.count + 1;
++   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
++      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
++   if (desc_count && !driver_set.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct panvk_opaque_desc *descs = driver_set.cpu;
++   memset(descs, 0, desc_count * PANVK_DESCRIPTOR_SIZE);
++   v9_emit_varying_descs(cmdbuf, vs, (struct mali_attribute_packed *)(&descs[0]),
++                         var_count);
++   pan_cast_and_pack(&descs[var_count], SAMPLER, cfg) {
++      cfg.clamp_integer_array_indices = false;
++   }
++   panvk_per_arch(cmd_fill_dyn_bufs)(&cmdbuf->state.gfx.desc_state, info,
++      (struct mali_buffer_packed *)(&descs[var_count + 1]));
++   cmdbuf->state.gfx.fs.desc.driver_set.dev_addr = driver_set.gpu;
++   cmdbuf->state.gfx.fs.desc.driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -5249,12 +5330,7 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+     * vkcube-only hardcoded guess. Position is IDVS-side and not counted here,
+     * so vs varying count (fs consumes a subset/same set) drives the stride. */
+    const unsigned vary_slots = MAX2(vs->info.varyings.formats.count, 1);
+-   /* The compiler places varyings by layout offset, not densely by count:
+-    * use the layout's real byte size (as CSF does) so a vertex's varyings
+-    * never spill into the next vertex packet. Never smaller than before. */
+-   const unsigned vary_bytes =
+-      MAX2(vary_slots * 16, ALIGN_POT(vs->info.varyings.formats.generic_size_B, 16));
+-   const unsigned vary_stride = secondary_shader ? vary_bytes : 0;
++   const unsigned vary_stride = secondary_shader ? v9_vary_stride(vs) : 0;
+    PANVK_TRACE_PRINTF(
+            "[V9-VARY] secondary=%d slots=%u packet=%u attr=%u var_spd=%d\n",
+            (int)secondary_shader, vary_slots,
+@@ -5263,7 +5339,12 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+ 
+    pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE, cfg) {
+       cfg.draw_mode = v9_translate_prim(info->prim);
+-      cfg.allow_rotating_primitives = polygon;
++      static int no_rotate = -1;
++      if (no_rotate < 0) {
++         const char *e = getenv("PANVK_V9_NO_ROTATE");
++         no_rotate = e && e[0] == '1';
++      }
++      cfg.allow_rotating_primitives = polygon && !no_rotate;
+       cfg.primitive_restart = false;
+       cfg.low_depth_cull = cfg.high_depth_cull =
+          vk_rasterization_state_depth_clip_enable(rs);
+@@ -5323,9 +5404,16 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+       cfg.flags_0.cull_back_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT);
+       cfg.flags_0.front_face_ccw =
+          rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+-      cfg.flags_0.multisample_enable = dyns->ms.rasterization_samples > 1;
++      static int no_msaa = -1;
++      if (no_msaa < 0) {
++         const char *e = getenv("PANVK_V9_NO_MSAA");
++         no_msaa = e && e[0] == '1';
++      }
++      cfg.flags_0.multisample_enable =
++         !no_msaa && dyns->ms.rasterization_samples > 1;
+       cfg.flags_1.sample_mask = cfg.flags_0.multisample_enable ? dyns->ms.sample_mask : 0xFFFF;
+       cfg.flags_0.aligned_line_ends = rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
++      cfg.flags_0.scissor_to_bounding_box = true;
+       cfg.vertex_array.packet = true;
+       /* v58e: occlusion queries on the v9 MALLOC_VERTEX path */
+       cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
+@@ -5341,40 +5429,72 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+             const char *e = getenv("PANVK_FORCE_EARLYZS");
+             force_early = e && e[0] == '1';
+          }
+-         const bool late_zs = !force_early &&
+-            !fs->info.fs.early_fragment_tests &&
+-            (fs->info.fs.can_discard || fs->info.fs.writes_depth ||
+-             fs->info.fs.writes_stencil || fs->info.fs.writes_coverage ||
+-             dyns->ms.alpha_to_coverage_enable);
++         static int force_late_all = -1;
++         if (force_late_all < 0) {
++            const char *e = getenv("PANVK_V9_FORCE_LATE");
++            force_late_all = e && e[0] == '1';
 +         }
-          if (db_on && fs->info.fs.early_fragment_tests && writes_zs_or_oq &&
-              !fs->info.fs.can_discard && !fs->fs.depth_bounds_app_mask &&
-              !dyns->ms.alpha_to_coverage_enable)
-@@ -5392,15 +5401,25 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
-          cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
-             (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
-              dyns->ms.alpha_to_coverage_enable);
--         /* FPK would discard what lies underneath; only allowed when blending
--          * doesn't read the destination (and no alpha-to-coverage). */
++         static int force_per_sample = -1;
++         if (force_per_sample < 0) {
++            const char *e = getenv("PANVK_V9_PER_SAMPLE");
++            force_per_sample = e && e[0] == '1';
++         }
+          if (panvk_skip_fs(fs->info.work_reg_count, fs->info.tls_size)) {
+             cfg.flags_0.cull_front_face = true;
+             cfg.flags_0.cull_back_face = true;
+          }
+-         cfg.flags_0.pixel_kill_operation =
+-            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
+-         cfg.flags_0.zs_update_operation =
+-            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
+-         /* Depth bounds emulation (csf-v11 092/116): the lowered FS reads the
+-          * tile depth and clears SampleMask bits outside the bounds, which
+-          * already makes ZS late without EarlyFragmentTests. With them, an
+-          * early update would let the FS read its own depth and keep the
+-          * writes of samples outside the bounds: test early, update after
+-          * the FS. Not when the app FS discards, writes SampleMask or uses
+-          * alpha-to-coverage (those must not gate EFT ZS writes). Same
+-          * condition as the ds.enable sysval. */
 +         const uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
 +                                 MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
 +         const uint8_t rt_written = color_attachment_written_mask(
 +            fs, &cmdbuf->vk.dynamic_graphics_state.cal);
 +         const uint8_t rt_read =
 +            color_attachment_read_mask(fs, &dyns->ial, rt_mask);
++         const VkImageAspectFlags roa = dyns->rasterization_order_access;
++         const bool roa_color = (roa & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
++         const bool roa_zs =
++            (roa & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
++         const bool has_depth = (cmdbuf->state.gfx.render.bound_attachments &
++                                 MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0;
++         const bool has_stencil = (cmdbuf->state.gfx.render.bound_attachments &
++                                   MESA_VK_RP_ATTACHMENT_STENCIL_BIT) != 0;
+          const bool db_on = fs->fs.depth_bounds &&
+-                            dyns->ds.depth.bounds_test.enable &&
+-                            (cmdbuf->state.gfx.render.bound_attachments &
+-                             MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
++                            dyns->ds.depth.bounds_test.enable && has_depth;
+          const bool writes_zs_or_oq =
+-            ((cmdbuf->state.gfx.render.bound_attachments &
+-              MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
+-             dyns->ds.depth.test_enable && dyns->ds.depth.write_enable) ||
+-            ((cmdbuf->state.gfx.render.bound_attachments &
+-              MESA_VK_RP_ATTACHMENT_STENCIL_BIT) &&
+-             dyns->ds.stencil.test_enable) ||
++            (has_depth && dyns->ds.depth.test_enable &&
++             dyns->ds.depth.write_enable &&
++             dyns->ds.depth.compare_op != VK_COMPARE_OP_NEVER) ||
++            (has_stencil && dyns->ds.stencil.test_enable) ||
+             cmdbuf->state.gfx.occlusion_query.mode !=
+                MALI_OCCLUSION_MODE_DISABLED;
++         const bool zs_always_passes =
++            !has_depth ||
++            ((!dyns->ds.depth.test_enable ||
++              dyns->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS) &&
++             (!dyns->ds.stencil.test_enable ||
++              (dyns->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
++               dyns->ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS)));
++         const enum pan_earlyzs_zs_tilebuf_read zs_read =
++            (z_attachment_read(fs, &dyns->ial) ||
++             s_attachment_read(fs, &dyns->ial) || db_on || roa_zs)
++               ? PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT
++               : PAN_EARLYZS_ZS_TILEBUF_NOT_READ;
++         const struct pan_earlyzs_state earlyzs =
++            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs_or_oq,
++                            dyns->ms.alpha_to_coverage_enable,
++                            zs_always_passes, zs_read);
++         const bool self_read_color = (rt_read & rt_written) != 0 || roa_color;
++         if (force_early) {
++            cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
++            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
++         } else {
++            cfg.flags_0.pixel_kill_operation =
++               (force_late_all || self_read_color)
++                  ? MALI_PIXEL_KILL_FORCE_LATE
++                  : (enum mali_pixel_kill)earlyzs.kill;
++            cfg.flags_0.zs_update_operation =
++               force_late_all ? MALI_PIXEL_KILL_FORCE_LATE
++                              : (enum mali_pixel_kill)earlyzs.update;
++         }
+          if (db_on && fs->info.fs.early_fragment_tests && writes_zs_or_oq &&
+              !fs->info.fs.can_discard && !fs->fs.depth_bounds_app_mask &&
+              !dyns->ms.alpha_to_coverage_enable)
+@@ -5383,7 +5503,7 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+           * and with MSAA for a blend shader, which writes one sample at a
+           * time: CSF build_dcd_flags(). After Noysz/panvk-g99-jm 0059. */
+          cfg.flags_0.evaluate_per_sample =
+-            (fs->info.fs.sample_shading ||
++            (force_per_sample || fs->info.fs.sample_shading ||
+              cmdbuf->state.gfx.cb.info.needs_shader) &&
+             dyns->ms.rasterization_samples > 1;
+          cfg.flags_0.alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
+@@ -5392,15 +5512,77 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+          cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
+             (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
+              dyns->ms.alpha_to_coverage_enable);
+-         /* FPK would discard what lies underneath; only allowed when blending
+-          * doesn't read the destination (and no alpha-to-coverage). */
 +         /* FPK would discard what lies underneath; disable when blending reads
 +          * the destination, with alpha-to-coverage, when not all bound color
 +          * targets are written, when the FS reads a color target it writes
 +          * (subpassLoad / fbfetch), or with rasterization-order color access. */
           cfg.flags_0.allow_forward_pixel_to_kill =
++            !force_late_all &&
              fs->info.fs.can_fpk &&
 +            !(rt_mask & ~rt_written) &&
-+            !(rt_read & rt_written) &&
++            !self_read_color &&
              !cmdbuf->state.gfx.cb.info.any_dest_read &&
--            !dyns->ms.alpha_to_coverage_enable;
-+            !dyns->ms.alpha_to_coverage_enable &&
-+            !roa_color;
-          cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+             !dyns->ms.alpha_to_coverage_enable;
+-         cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
 -         cfg.flags_1.render_target_mask =
 -            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
-+         cfg.flags_1.render_target_mask = rt_written;
++         cfg.flags_0.allow_forward_pixel_to_be_killed =
++            !force_late_all && !fs->info.writes_global && !self_read_color;
++         cfg.flags_1.render_target_mask = rt_written | rt_read;
++         {
++            static int v9_diag = -1;
++            if (v9_diag < 0) {
++               const char *e = getenv("PANVK_V9_DIAG");
++               v9_diag = e && e[0] == '1';
++            }
++            if (v9_diag) {
++               static uint64_t seen[64];
++               static unsigned nseen;
++               const uint32_t var_cnt =
++                  cmdbuf->state.gfx.fs.shader
++                     ? cmdbuf->state.gfx.fs.shader->desc_info.fs_varying_attr_desc_count
++                     : 0;
++               const uint64_t sig =
++                  ((uint64_t)info->prim) |
++                  ((uint64_t)dyns->ms.rasterization_samples << 6) |
++                  ((uint64_t)rt_mask << 12) |
++                  ((uint64_t)rt_written << 20) |
++                  ((uint64_t)rt_read << 28) |
++                  ((uint64_t)roa << 36) |
++                  ((uint64_t)(var_cnt != 0) << 40) |
++                  ((uint64_t)(fs->info.bifrost.uses_ld_var != 0) << 41) |
++                  ((uint64_t)(cmdbuf->state.gfx.cb.info.needs_shader != 0) << 42) |
++                  ((uint64_t)(cmdbuf->state.gfx.cb.info.any_dest_read != 0) << 43) |
++                  ((uint64_t)(fs->info.fs.sidefx != 0) << 44) |
++                  ((uint64_t)(fs->info.fs.can_fpk != 0) << 45) |
++                  ((uint64_t)earlyzs.kill << 46) |
++                  ((uint64_t)earlyzs.update << 49) |
++                  ((uint64_t)(has_stencil && dyns->ds.stencil.test_enable) << 52) |
++                  ((uint64_t)(has_depth && dyns->ds.depth.test_enable) << 53) |
++                  ((uint64_t)(dyns->ms.alpha_to_coverage_enable != 0) << 54);
++               bool dup = false;
++               for (unsigned i = 0; i < nseen; i++)
++                  if (seen[i] == sig) { dup = true; break; }
++               if (!dup && nseen < 64) {
++                  seen[nseen++] = sig;
++                  mesa_logi("v9_diag: prim=%u smp=%u rt(m=%x w=%x r=%x) roa=%x "
++                            "var=%u ld_var=%u bsh=%u dest=%u sfx=%u fpk=%u->%u "
++                            "ez=(%u,%u) z=%u s=%u a2c=%u",
++                            (unsigned)info->prim,
++                            (unsigned)dyns->ms.rasterization_samples,
++                            (unsigned)rt_mask, (unsigned)rt_written,
++                            (unsigned)rt_read, (unsigned)roa,
++                            (unsigned)var_cnt,
++                            (unsigned)fs->info.bifrost.uses_ld_var,
++                            (unsigned)cmdbuf->state.gfx.cb.info.needs_shader,
++                            (unsigned)cmdbuf->state.gfx.cb.info.any_dest_read,
++                            (unsigned)fs->info.fs.sidefx,
++                            (unsigned)fs->info.fs.can_fpk,
++                            (unsigned)cfg.flags_0.allow_forward_pixel_to_kill,
++                            (unsigned)earlyzs.kill, (unsigned)earlyzs.update,
++                            (unsigned)(has_depth && dyns->ds.depth.test_enable),
++                            (unsigned)(has_stencil && dyns->ds.stencil.test_enable),
++                            (unsigned)dyns->ms.alpha_to_coverage_enable);
++               }
++            }
++         }
           cfg.shader.resources = cmdbuf->state.gfx.fs.desc.res_table;
           cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
           cfg.shader.thread_storage = batch->tls.gpu;
+@@ -5411,6 +5593,8 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+          cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
+          cfg.flags_0.allow_forward_pixel_to_kill = true;
+          cfg.flags_0.allow_forward_pixel_to_be_killed = true;
++         cfg.flags_0.overdraw_alpha0 = true;
++         cfg.flags_0.overdraw_alpha1 = true;
+       }
+    }
+ 
+@@ -7200,7 +7384,7 @@ v9_cmd_draw_layer(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
+    if (result != VK_SUCCESS)
+       return;
+    if (fs) {
+-      result = v9_prepare_fs_driver_set(cmdbuf);
++      result = v9_prepare_fs_driver_set(cmdbuf, vs);
+       if (result != VK_SUCCESS)
+          return;
+       result = panvk_per_arch(cmd_prepare_shader_res_table)(
 diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
 index 33d9624..05a3413 100644
 --- a/src/panfrost/vulkan/panvk_device_memory.c
