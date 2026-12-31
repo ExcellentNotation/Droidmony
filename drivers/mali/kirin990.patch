@@ -200,7 +200,7 @@ index 241fe04..3bfcb2c 100644
     assert(cmdbuf->cur_batch);
     return cmdbuf->cur_batch;
 diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
-index af2102b..9b7691e 100644
+index af2102b..0d668ac 100644
 --- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
 @@ -5012,14 +5012,95 @@ v9_prepare_stage_driver_set(struct panvk_cmd_buffer *cmdbuf,
@@ -317,39 +317,15 @@ index af2102b..9b7691e 100644
     PANVK_TRACE_PRINTF(
             "[V9-VARY] secondary=%d slots=%u packet=%u attr=%u var_spd=%d\n",
             (int)secondary_shader, vary_slots,
-@@ -5263,7 +5339,12 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
- 
-    pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE, cfg) {
-       cfg.draw_mode = v9_translate_prim(info->prim);
--      cfg.allow_rotating_primitives = polygon;
-+      static int no_rotate = -1;
-+      if (no_rotate < 0) {
-+         const char *e = getenv("PANVK_V9_NO_ROTATE");
-+         no_rotate = e && e[0] == '1';
-+      }
-+      cfg.allow_rotating_primitives = polygon && !no_rotate;
-       cfg.primitive_restart = false;
-       cfg.low_depth_cull = cfg.high_depth_cull =
-          vk_rasterization_state_depth_clip_enable(rs);
-@@ -5323,9 +5404,16 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
-       cfg.flags_0.cull_back_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT);
-       cfg.flags_0.front_face_ccw =
-          rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
--      cfg.flags_0.multisample_enable = dyns->ms.rasterization_samples > 1;
-+      static int no_msaa = -1;
-+      if (no_msaa < 0) {
-+         const char *e = getenv("PANVK_V9_NO_MSAA");
-+         no_msaa = e && e[0] == '1';
-+      }
-+      cfg.flags_0.multisample_enable =
-+         !no_msaa && dyns->ms.rasterization_samples > 1;
+@@ -5326,6 +5402,7 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+       cfg.flags_0.multisample_enable = dyns->ms.rasterization_samples > 1;
        cfg.flags_1.sample_mask = cfg.flags_0.multisample_enable ? dyns->ms.sample_mask : 0xFFFF;
        cfg.flags_0.aligned_line_ends = rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
 +      cfg.flags_0.scissor_to_bounding_box = true;
        cfg.vertex_array.packet = true;
        /* v58e: occlusion queries on the v9 MALLOC_VERTEX path */
        cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
-@@ -5341,40 +5429,72 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+@@ -5341,19 +5418,60 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
              const char *e = getenv("PANVK_FORCE_EARLYZS");
              force_early = e && e[0] == '1';
           }
@@ -358,16 +334,6 @@ index af2102b..9b7691e 100644
 -            (fs->info.fs.can_discard || fs->info.fs.writes_depth ||
 -             fs->info.fs.writes_stencil || fs->info.fs.writes_coverage ||
 -             dyns->ms.alpha_to_coverage_enable);
-+         static int force_late_all = -1;
-+         if (force_late_all < 0) {
-+            const char *e = getenv("PANVK_V9_FORCE_LATE");
-+            force_late_all = e && e[0] == '1';
-+         }
-+         static int force_per_sample = -1;
-+         if (force_per_sample < 0) {
-+            const char *e = getenv("PANVK_V9_PER_SAMPLE");
-+            force_per_sample = e && e[0] == '1';
-+         }
           if (panvk_skip_fs(fs->info.work_reg_count, fs->info.tls_size)) {
              cfg.flags_0.cull_front_face = true;
              cfg.flags_0.cull_back_face = true;
@@ -376,14 +342,6 @@ index af2102b..9b7691e 100644
 -            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
 -         cfg.flags_0.zs_update_operation =
 -            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
--         /* Depth bounds emulation (csf-v11 092/116): the lowered FS reads the
--          * tile depth and clears SampleMask bits outside the bounds, which
--          * already makes ZS late without EarlyFragmentTests. With them, an
--          * early update would let the FS read its own depth and keep the
--          * writes of samples outside the bounds: test early, update after
--          * the FS. Not when the app FS discards, writes SampleMask or uses
--          * alpha-to-coverage (those must not gate EFT ZS writes). Same
--          * condition as the ds.enable sysval. */
 +         const uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
 +                                 MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
 +         const uint8_t rt_written = color_attachment_written_mask(
@@ -398,24 +356,15 @@ index af2102b..9b7691e 100644
 +                                 MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0;
 +         const bool has_stencil = (cmdbuf->state.gfx.render.bound_attachments &
 +                                   MESA_VK_RP_ATTACHMENT_STENCIL_BIT) != 0;
-          const bool db_on = fs->fs.depth_bounds &&
--                            dyns->ds.depth.bounds_test.enable &&
--                            (cmdbuf->state.gfx.render.bound_attachments &
--                             MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
++         const bool db_on = fs->fs.depth_bounds &&
 +                            dyns->ds.depth.bounds_test.enable && has_depth;
-          const bool writes_zs_or_oq =
--            ((cmdbuf->state.gfx.render.bound_attachments &
--              MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
--             dyns->ds.depth.test_enable && dyns->ds.depth.write_enable) ||
--            ((cmdbuf->state.gfx.render.bound_attachments &
--              MESA_VK_RP_ATTACHMENT_STENCIL_BIT) &&
--             dyns->ds.stencil.test_enable) ||
++         const bool writes_zs_or_oq =
 +            (has_depth && dyns->ds.depth.test_enable &&
 +             dyns->ds.depth.write_enable &&
 +             dyns->ds.depth.compare_op != VK_COMPARE_OP_NEVER) ||
 +            (has_stencil && dyns->ds.stencil.test_enable) ||
-             cmdbuf->state.gfx.occlusion_query.mode !=
-                MALI_OCCLUSION_MODE_DISABLED;
++            cmdbuf->state.gfx.occlusion_query.mode !=
++               MALI_OCCLUSION_MODE_DISABLED;
 +         const bool zs_always_passes =
 +            !has_depth ||
 +            ((!dyns->ds.depth.test_enable ||
@@ -438,26 +387,35 @@ index af2102b..9b7691e 100644
 +            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
 +         } else {
 +            cfg.flags_0.pixel_kill_operation =
-+               (force_late_all || self_read_color)
-+                  ? MALI_PIXEL_KILL_FORCE_LATE
-+                  : (enum mali_pixel_kill)earlyzs.kill;
++               self_read_color ? MALI_PIXEL_KILL_FORCE_LATE
++                               : (enum mali_pixel_kill)earlyzs.kill;
 +            cfg.flags_0.zs_update_operation =
-+               force_late_all ? MALI_PIXEL_KILL_FORCE_LATE
-+                              : (enum mali_pixel_kill)earlyzs.update;
++               (enum mali_pixel_kill)earlyzs.update;
 +         }
+          /* Depth bounds emulation (csf-v11 092/116): the lowered FS reads the
+           * tile depth and clears SampleMask bits outside the bounds, which
+           * already makes ZS late without EarlyFragmentTests. With them, an
+@@ -5362,19 +5480,6 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+           * the FS. Not when the app FS discards, writes SampleMask or uses
+           * alpha-to-coverage (those must not gate EFT ZS writes). Same
+           * condition as the ds.enable sysval. */
+-         const bool db_on = fs->fs.depth_bounds &&
+-                            dyns->ds.depth.bounds_test.enable &&
+-                            (cmdbuf->state.gfx.render.bound_attachments &
+-                             MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
+-         const bool writes_zs_or_oq =
+-            ((cmdbuf->state.gfx.render.bound_attachments &
+-              MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
+-             dyns->ds.depth.test_enable && dyns->ds.depth.write_enable) ||
+-            ((cmdbuf->state.gfx.render.bound_attachments &
+-              MESA_VK_RP_ATTACHMENT_STENCIL_BIT) &&
+-             dyns->ds.stencil.test_enable) ||
+-            cmdbuf->state.gfx.occlusion_query.mode !=
+-               MALI_OCCLUSION_MODE_DISABLED;
           if (db_on && fs->info.fs.early_fragment_tests && writes_zs_or_oq &&
               !fs->info.fs.can_discard && !fs->fs.depth_bounds_app_mask &&
               !dyns->ms.alpha_to_coverage_enable)
-@@ -5383,7 +5503,7 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
-           * and with MSAA for a blend shader, which writes one sample at a
-           * time: CSF build_dcd_flags(). After Noysz/panvk-g99-jm 0059. */
-          cfg.flags_0.evaluate_per_sample =
--            (fs->info.fs.sample_shading ||
-+            (force_per_sample || fs->info.fs.sample_shading ||
-              cmdbuf->state.gfx.cb.info.needs_shader) &&
-             dyns->ms.rasterization_samples > 1;
-          cfg.flags_0.alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
-@@ -5392,15 +5512,77 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+@@ -5392,15 +5497,19 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
           cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
              (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
               dyns->ms.alpha_to_coverage_enable);
@@ -468,7 +426,6 @@ index af2102b..9b7691e 100644
 +          * targets are written, when the FS reads a color target it writes
 +          * (subpassLoad / fbfetch), or with rasterization-order color access. */
           cfg.flags_0.allow_forward_pixel_to_kill =
-+            !force_late_all &&
              fs->info.fs.can_fpk &&
 +            !(rt_mask & ~rt_written) &&
 +            !self_read_color &&
@@ -478,69 +435,12 @@ index af2102b..9b7691e 100644
 -         cfg.flags_1.render_target_mask =
 -            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
 +         cfg.flags_0.allow_forward_pixel_to_be_killed =
-+            !force_late_all && !fs->info.writes_global && !self_read_color;
++            !fs->info.writes_global && !self_read_color;
 +         cfg.flags_1.render_target_mask = rt_written | rt_read;
-+         {
-+            static int v9_diag = -1;
-+            if (v9_diag < 0) {
-+               const char *e = getenv("PANVK_V9_DIAG");
-+               v9_diag = e && e[0] == '1';
-+            }
-+            if (v9_diag) {
-+               static uint64_t seen[64];
-+               static unsigned nseen;
-+               const uint32_t var_cnt =
-+                  cmdbuf->state.gfx.fs.shader
-+                     ? cmdbuf->state.gfx.fs.shader->desc_info.fs_varying_attr_desc_count
-+                     : 0;
-+               const uint64_t sig =
-+                  ((uint64_t)info->prim) |
-+                  ((uint64_t)dyns->ms.rasterization_samples << 6) |
-+                  ((uint64_t)rt_mask << 12) |
-+                  ((uint64_t)rt_written << 20) |
-+                  ((uint64_t)rt_read << 28) |
-+                  ((uint64_t)roa << 36) |
-+                  ((uint64_t)(var_cnt != 0) << 40) |
-+                  ((uint64_t)(fs->info.bifrost.uses_ld_var != 0) << 41) |
-+                  ((uint64_t)(cmdbuf->state.gfx.cb.info.needs_shader != 0) << 42) |
-+                  ((uint64_t)(cmdbuf->state.gfx.cb.info.any_dest_read != 0) << 43) |
-+                  ((uint64_t)(fs->info.fs.sidefx != 0) << 44) |
-+                  ((uint64_t)(fs->info.fs.can_fpk != 0) << 45) |
-+                  ((uint64_t)earlyzs.kill << 46) |
-+                  ((uint64_t)earlyzs.update << 49) |
-+                  ((uint64_t)(has_stencil && dyns->ds.stencil.test_enable) << 52) |
-+                  ((uint64_t)(has_depth && dyns->ds.depth.test_enable) << 53) |
-+                  ((uint64_t)(dyns->ms.alpha_to_coverage_enable != 0) << 54);
-+               bool dup = false;
-+               for (unsigned i = 0; i < nseen; i++)
-+                  if (seen[i] == sig) { dup = true; break; }
-+               if (!dup && nseen < 64) {
-+                  seen[nseen++] = sig;
-+                  mesa_logi("v9_diag: prim=%u smp=%u rt(m=%x w=%x r=%x) roa=%x "
-+                            "var=%u ld_var=%u bsh=%u dest=%u sfx=%u fpk=%u->%u "
-+                            "ez=(%u,%u) z=%u s=%u a2c=%u",
-+                            (unsigned)info->prim,
-+                            (unsigned)dyns->ms.rasterization_samples,
-+                            (unsigned)rt_mask, (unsigned)rt_written,
-+                            (unsigned)rt_read, (unsigned)roa,
-+                            (unsigned)var_cnt,
-+                            (unsigned)fs->info.bifrost.uses_ld_var,
-+                            (unsigned)cmdbuf->state.gfx.cb.info.needs_shader,
-+                            (unsigned)cmdbuf->state.gfx.cb.info.any_dest_read,
-+                            (unsigned)fs->info.fs.sidefx,
-+                            (unsigned)fs->info.fs.can_fpk,
-+                            (unsigned)cfg.flags_0.allow_forward_pixel_to_kill,
-+                            (unsigned)earlyzs.kill, (unsigned)earlyzs.update,
-+                            (unsigned)(has_depth && dyns->ds.depth.test_enable),
-+                            (unsigned)(has_stencil && dyns->ds.stencil.test_enable),
-+                            (unsigned)dyns->ms.alpha_to_coverage_enable);
-+               }
-+            }
-+         }
           cfg.shader.resources = cmdbuf->state.gfx.fs.desc.res_table;
           cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
           cfg.shader.thread_storage = batch->tls.gpu;
-@@ -5411,6 +5593,8 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+@@ -5411,6 +5520,8 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
           cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
           cfg.flags_0.allow_forward_pixel_to_kill = true;
           cfg.flags_0.allow_forward_pixel_to_be_killed = true;
@@ -549,7 +449,7 @@ index af2102b..9b7691e 100644
        }
     }
  
-@@ -7200,7 +7384,7 @@ v9_cmd_draw_layer(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
+@@ -7200,7 +7311,7 @@ v9_cmd_draw_layer(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
     if (result != VK_SUCCESS)
        return;
     if (fs) {
