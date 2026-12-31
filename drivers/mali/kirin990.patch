@@ -199,6 +199,57 @@ index 241fe04..3bfcb2c 100644
  #endif
     assert(cmdbuf->cur_batch);
     return cmdbuf->cur_batch;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index af2102b..1d326f6 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -5375,6 +5375,15 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+              dyns->ds.stencil.test_enable) ||
+             cmdbuf->state.gfx.occlusion_query.mode !=
+                MALI_OCCLUSION_MODE_DISABLED;
++         const VkImageAspectFlags roa = dyns->rasterization_order_access;
++         const bool roa_color = roa & VK_IMAGE_ASPECT_COLOR_BIT;
++         const bool roa_zs =
++            roa & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
++         if (roa_zs || z_attachment_read(fs, &dyns->ial) ||
++             s_attachment_read(fs, &dyns->ial)) {
++            cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_LATE;
++            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
++         }
+          if (db_on && fs->info.fs.early_fragment_tests && writes_zs_or_oq &&
+              !fs->info.fs.can_discard && !fs->fs.depth_bounds_app_mask &&
+              !dyns->ms.alpha_to_coverage_enable)
+@@ -5392,15 +5401,25 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+          cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
+             (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
+              dyns->ms.alpha_to_coverage_enable);
+-         /* FPK would discard what lies underneath; only allowed when blending
+-          * doesn't read the destination (and no alpha-to-coverage). */
++         const uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
++                                 MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
++         const uint8_t rt_written = color_attachment_written_mask(
++            fs, &cmdbuf->vk.dynamic_graphics_state.cal);
++         const uint8_t rt_read =
++            color_attachment_read_mask(fs, &dyns->ial, rt_mask);
++         /* FPK would discard what lies underneath; disable when blending reads
++          * the destination, with alpha-to-coverage, when not all bound color
++          * targets are written, when the FS reads a color target it writes
++          * (subpassLoad / fbfetch), or with rasterization-order color access. */
+          cfg.flags_0.allow_forward_pixel_to_kill =
+             fs->info.fs.can_fpk &&
++            !(rt_mask & ~rt_written) &&
++            !(rt_read & rt_written) &&
+             !cmdbuf->state.gfx.cb.info.any_dest_read &&
+-            !dyns->ms.alpha_to_coverage_enable;
++            !dyns->ms.alpha_to_coverage_enable &&
++            !roa_color;
+          cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+-         cfg.flags_1.render_target_mask =
+-            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
++         cfg.flags_1.render_target_mask = rt_written;
+          cfg.shader.resources = cmdbuf->state.gfx.fs.desc.res_table;
+          cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
+          cfg.shader.thread_storage = batch->tls.gpu;
 diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
 index 33d9624..05a3413 100644
 --- a/src/panfrost/vulkan/panvk_device_memory.c
@@ -454,6 +505,45 @@ index 38f1411..97b8a1f 100644
     nir_def *base = PAN_ARCH >= 9
                        ? nir_load_constant_base_ptr(b, 1, 64)
                        : load_sysval(b, common, 64, constant_data);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 9bd0e62..ac838f8 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -216,9 +216,9 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_primitives_generated_query = PAN_ARCH >= 9,
+       .EXT_provoking_vertex = true,
+       .EXT_queue_family_foreign = true,
+-      /* v6/v7: input attachments read the tile buffer (jm-v7 tile reads),
+-       * whose per-pixel accesses are ordered; FPK is off for such draws. */
+-      .EXT_rasterization_order_attachment_access = PAN_ARCH != 9,
++      /* v6/v7/v9: input attachments read the tile buffer, whose per-pixel
++       * accesses are ordered; FPK is off for such draws. */
++      .EXT_rasterization_order_attachment_access = true,
+       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
+       .EXT_robustness2 = true,
+       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
+@@ -266,7 +266,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .ARM_shader_core_builtins = true,
+       .ARM_shader_core_properties = true,
+       .ARM_scheduling_controls = true,
+-      .ARM_rasterization_order_attachment_access = PAN_ARCH != 9,
++      .ARM_rasterization_order_attachment_access = true,
+    };
+ }
+ 
+@@ -864,9 +864,9 @@ panvk_per_arch(get_physical_device_features)(
+ #endif
+ 
+       /* VK_EXT_rasterization_order_attachment_access */
+-      .rasterizationOrderColorAttachmentAccess = PAN_ARCH != 9,
+-      .rasterizationOrderDepthAttachmentAccess = PAN_ARCH != 9,
+-      .rasterizationOrderStencilAttachmentAccess = PAN_ARCH != 9,
++      .rasterizationOrderColorAttachmentAccess = true,
++      .rasterizationOrderDepthAttachmentAccess = true,
++      .rasterizationOrderStencilAttachmentAccess = true,
+       .multiDraw = PAN_ARCH >= 10,
+ 
+       /* VK_ANDROID_external_format_resolve */
 diff --git a/src/util/compress.c b/src/util/compress.c
 index 1f4b429..d4d2fd3 100644
 --- a/src/util/compress.c
